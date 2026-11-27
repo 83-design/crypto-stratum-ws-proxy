@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: crypto-stratum-ws-proxy
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: DEFAULT_POOL_HOST
+        value: pool.supportxmr.com
+      - key: DEFAULT_POOL_PORT
+        value: "3333"
+      - key: NODE_ENV
+        value: production

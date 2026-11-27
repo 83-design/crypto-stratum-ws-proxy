@@ -1,0 +1,15 @@
+{
+  "name": "crypto-stratum-ws-proxy",
+  "version": "1.0.0",
+  "description": "High-throughput WebSocket to TCP Stratum pool bridge for in-browser crypto miners",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
