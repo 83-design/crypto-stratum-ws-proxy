@@ -35,6 +35,7 @@ const ORDERS_FILE = path.join(__dirname, 'orders.json');
 const SKU_MAP = {
   amazon:           { name: 'Amazon Gift Card',    reloadlyId: 5,    digisellerId: 1001, prefix: 'AMZN' },
   vpn:              { name: 'Cheburnet VPN',       reloadlyId: 60,   digisellerId: 1012, prefix: 'CHBR' },
+  cinema:           { name: 'Онлайн-кинотеатры',   reloadlyId: 65,   digisellerId: 1013, prefix: 'KINO' },
   aliex:            { name: 'AliExpress Coupon',   reloadlyId: 12,   digisellerId: 1002, prefix: 'ALIX' },
   ozon:             { name: 'Ozon Gift Card',      reloadlyId: 18,   digisellerId: 1003, prefix: 'OZON' },
   wb:               { name: 'Wildberries Balance', reloadlyId: 19,   digisellerId: 1004, prefix: 'WLDB' },
