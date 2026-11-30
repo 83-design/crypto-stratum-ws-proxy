@@ -19,6 +19,10 @@ const TONAPI_BASE = 'https://tonapi.io/v2';
 const TONAPI_KEY = process.env.TONAPI_KEY || '';
 const TON_POLL_INTERVAL_MS = 10000;
 
+// CryptoBot (Crypto Pay API @CryptoBot)
+const CRYPTOBOT_API_TOKEN = process.env.CRYPTOBOT_API_TOKEN || '690381:AAIIOeL20uueZqdPkYcrYMDf9Ewhz9k5H7w';
+const CRYPTOBOT_API_BASE = 'https://pay.crypt.bot/api';
+
 const SUPPLIER_PROVIDER = (process.env.SUPPLIER_PROVIDER || 'mock_auto').toLowerCase(); // 'reloadly' | 'digiseller' | 'mock_auto'
 const SUPPLIER_API_KEY = process.env.SUPPLIER_API_KEY || '';
 
@@ -30,6 +34,7 @@ const ORDERS_FILE = path.join(__dirname, 'orders.json');
 // SKU mapping for automated supplier procurement
 const SKU_MAP = {
   amazon:           { name: 'Amazon Gift Card',    reloadlyId: 5,    digisellerId: 1001, prefix: 'AMZN' },
+  vpn:              { name: 'Cheburnet VPN',       reloadlyId: 60,   digisellerId: 1012, prefix: 'CHBR' },
   aliex:            { name: 'AliExpress Coupon',   reloadlyId: 12,   digisellerId: 1002, prefix: 'ALIX' },
   ozon:             { name: 'Ozon Gift Card',      reloadlyId: 18,   digisellerId: 1003, prefix: 'OZON' },
   wb:               { name: 'Wildberries Balance', reloadlyId: 19,   digisellerId: 1004, prefix: 'WLDB' },
@@ -105,9 +110,110 @@ function sanitizeOrder(order) {
     digitalCodes: order.status === 'FULFILLED' ? order.digitalCodes : [],
     paidTxHash: order.paidTxHash || null,
     supplierProvider: order.supplierProvider || null,
+    cryptoBotInvoiceId: order.cryptoBotInvoiceId || null,
+    cryptoBotPayUrl: order.cryptoBotPayUrl || null,
+    cryptoBotMiniAppUrl: order.cryptoBotMiniAppUrl || null,
     createdAt: order.createdAt,
     updatedAt: order.updatedAt
   };
+}
+
+// ── CryptoBot API Helpers (@CryptoBot) ──────────────────────────────────────
+async function createCryptoBotInvoice(order) {
+  if (!CRYPTOBOT_API_TOKEN) return null;
+  try {
+    const itemsText = (order.items || []).map(i => `${i.name || i.id} x${i.qty || 1}`).join(', ');
+    const desc = `Заказ ${order.memo}: ${itemsText}`.slice(0, 1024);
+    const body = {
+      currency_type: 'crypto',
+      asset: 'USDT',
+      amount: Number(order.totalUsd).toFixed(2),
+      description: desc,
+      payload: order.id,
+      paid_btn_name: 'openChannel',
+      paid_btn_url: 'https://83-design.github.io/crypto-gift-store/',
+      allow_comments: true,
+      allow_anonymous: true
+    };
+    const resp = await fetch(`${CRYPTOBOT_API_BASE}/createInvoice`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Crypto-Pay-API-Token': CRYPTOBOT_API_TOKEN
+      },
+      body: JSON.stringify(body)
+    });
+    const data = await resp.json();
+    if (data && data.ok && data.result) {
+      console.log(`[CryptoBot] Invoice created for ${order.memo}: #${data.result.invoice_id} -> ${data.result.bot_invoice_url || data.result.pay_url}`);
+      return data.result;
+    } else {
+      console.warn('[CryptoBot] createInvoice error:', data);
+    }
+  } catch (err) {
+    console.warn('[CryptoBot] createInvoice failed:', err.message);
+  }
+  return null;
+}
+
+async function checkCryptoBotInvoiceStatus(invoiceId) {
+  if (!CRYPTOBOT_API_TOKEN || !invoiceId) return null;
+  try {
+    const resp = await fetch(`${CRYPTOBOT_API_BASE}/getInvoices?invoice_ids=${invoiceId}`, {
+      headers: { 'Crypto-Pay-API-Token': CRYPTOBOT_API_TOKEN }
+    });
+    const data = await resp.json();
+    if (data && data.ok && Array.isArray(data.result && data.result.items)) {
+      const inv = data.result.items.find(i => String(i.invoice_id) === String(invoiceId));
+      return inv || null;
+    }
+  } catch (err) {
+    console.warn('[CryptoBot] checkInvoiceStatus failed:', err.message);
+  }
+  return null;
+}
+
+async function pollCryptoBotPayments() {
+  if (!CRYPTOBOT_API_TOKEN) return;
+  const pendingOrders = Array.from(orders.values()).filter(
+    o => o.status === 'PENDING' && o.cryptoBotInvoiceId
+  );
+  if (!pendingOrders.length) return;
+
+  try {
+    const invoiceIds = pendingOrders.map(o => o.cryptoBotInvoiceId).join(',');
+    const resp = await fetch(`${CRYPTOBOT_API_BASE}/getInvoices?invoice_ids=${invoiceIds}`, {
+      headers: { 'Crypto-Pay-API-Token': CRYPTOBOT_API_TOKEN }
+    });
+    const data = await resp.json();
+    if (data && data.ok && Array.isArray(data.result && data.result.items)) {
+      for (const item of data.result.items) {
+        if (item.status === 'paid') {
+          const order = pendingOrders.find(o => String(o.cryptoBotInvoiceId) === String(item.invoice_id));
+          if (order && order.status === 'PENDING') {
+            console.log(`[CryptoBot] Order ${order.memo} PAID via invoice #${item.invoice_id}`);
+            order.status = 'PAID';
+            order.paidTxHash = `cryptobot_${item.invoice_id}`;
+            order.updatedAt = new Date().toISOString();
+            saveOrders();
+
+            await fulfillViaSupplierAPI(order);
+
+            const itemsText = order.items.map(i => `• ${i.name || i.id} ×${i.qty || 1}`).join('\n');
+            await sendTelegramMessage(
+              `⚡ <b>Заказ ${order.memo} ОПЛАЧЕН через @CryptoBot!</b>\n\n` +
+              `${itemsText}\n\n` +
+              `Сумма: <b>$${order.totalUsd} USDT</b>\n` +
+              `Инвойс: <code>#${item.invoice_id}</code>\n` +
+              `Статус: <b>${order.status}</b>`
+            );
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[CryptoBot] poll error:', err.message);
+  }
 }
 
 // ── Telegram Bot Helper ──────────────────────────────────────────────────────
@@ -428,6 +534,7 @@ function sendJson(res, status, data) {
 }
 
 loadOrders();
+setInterval(pollCryptoBotPayments, 4000);
 setInterval(pollTonPayments, TON_POLL_INTERVAL_MS);
 setInterval(pollTelegramUpdates, 5000);
 
@@ -504,9 +611,20 @@ const server = http.createServer(async (req, res) => {
         status: 'PENDING',
         digitalCodes: [],
         paidTxHash: null,
+        cryptoBotInvoiceId: null,
+        cryptoBotPayUrl: null,
+        cryptoBotMiniAppUrl: null,
         createdAt: now,
         updatedAt: now
       };
+
+      // Create CryptoBot invoice
+      const inv = await createCryptoBotInvoice(order);
+      if (inv) {
+        order.cryptoBotInvoiceId = inv.invoice_id;
+        order.cryptoBotPayUrl = inv.bot_invoice_url || inv.pay_url;
+        order.cryptoBotMiniAppUrl = inv.mini_app_invoice_url || null;
+      }
 
       orders.set(id, order);
       saveOrders();
@@ -516,11 +634,12 @@ const server = http.createServer(async (req, res) => {
       // Immediately notify admin in Telegram about the new purchase
       const itemsText = items.map(i => `• ${i.name || i.id} ×${i.qty || 1} ($${i.price || 0})`).join('\n');
       const contactLine = buyerContact ? `\nКонтакт: <b>${buyerContact}</b>` : '';
+      const botPayLine = order.cryptoBotPayUrl ? `\nИнвойс CryptoBot: <a href="${order.cryptoBotPayUrl}">Оплатить в боте</a>` : '';
       const tgMsg = await sendTelegramMessage(
         `🛒 <b>Новый заказ ${memo}</b>\n\n` +
         `${itemsText}\n\n` +
-        `Сумма: <b>$${order.totalUsd}</b> (${expectedAmount} ${method.toUpperCase()})\n` +
-        `Статус: <b>Ожидает оплату TON</b>${contactLine}\n` +
+        `Сумма: <b>$${order.totalUsd}</b> (CryptoBot / ${expectedAmount} ${method.toUpperCase()})\n` +
+        `Статус: <b>Ожидает оплату в @CryptoBot</b>${contactLine}${botPayLine}\n` +
         `Время: <code>${new Date(now).toLocaleString('ru-RU')}</code>`,
         {
           inline_keyboard: [
@@ -565,6 +684,20 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 404, { error: 'Order not found' });
       return;
     }
+
+    // Instant CryptoBot check if pending
+    if (order.status === 'PENDING' && order.cryptoBotInvoiceId) {
+      const inv = await checkCryptoBotInvoiceStatus(order.cryptoBotInvoiceId);
+      if (inv && inv.status === 'paid') {
+        console.log(`[CryptoBot] Status check: order ${order.memo} PAID via invoice #${inv.invoice_id}`);
+        order.status = 'PAID';
+        order.paidTxHash = `cryptobot_${inv.invoice_id}`;
+        order.updatedAt = new Date().toISOString();
+        saveOrders();
+        await fulfillViaSupplierAPI(order);
+      }
+    }
+
     sendJson(res, 200, sanitizeOrder(order));
     return;
   }
@@ -578,14 +711,28 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 404, { error: 'Order not found' });
       return;
     }
+
+    // Check CryptoBot first
+    if (order.status === 'PENDING' && order.cryptoBotInvoiceId) {
+      const inv = await checkCryptoBotInvoiceStatus(order.cryptoBotInvoiceId);
+      if (inv && inv.status === 'paid') {
+        order.status = 'PAID';
+        order.paidTxHash = `cryptobot_${inv.invoice_id}`;
+        order.updatedAt = new Date().toISOString();
+        saveOrders();
+        await fulfillViaSupplierAPI(order);
+      }
+    }
+
     const itemsText = order.items.map(i => `${i.name || i.id} ×${i.qty || 1}`).join(', ');
     const contactLine = order.buyerContact ? `\nКонтакт: <b>${order.buyerContact}</b>` : '';
+    const botPayLine = order.cryptoBotPayUrl ? `\nИнвойс: <a href="${order.cryptoBotPayUrl}">Оплатить в CryptoBot</a>` : '';
     const msg = await sendTelegramMessage(
-      `🔔 <b>Покупатель нажал «Я оплатил»!</b>\n` +
+      `🔔 <b>Покупатель нажал «Проверить оплату»!</b>\n` +
       `Заказ: <b>${order.memo}</b>\n` +
       `Товары: <b>${itemsText}</b>\n` +
-      `Сумма: <b>$${order.totalUsd}</b> (${order.expectedAmount} ${order.method.toUpperCase()})${contactLine}\n` +
-      `<i>Проверяем транзакцию в сети TON...</i>`,
+      `Сумма: <b>$${order.totalUsd}</b> (${order.expectedAmount} ${order.method.toUpperCase()})${contactLine}${botPayLine}\n` +
+      `<i>Проверяем статус инвойса в @CryptoBot...</i>`,
       {
         inline_keyboard: [
           [
@@ -598,6 +745,7 @@ const server = http.createServer(async (req, res) => {
     if (msg && msg.message_id) {
       pendingManualReplies.set(msg.message_id, order.id);
     }
+    await pollCryptoBotPayments();
     await pollTonPayments();
     sendJson(res, 200, sanitizeOrder(order));
     return;
