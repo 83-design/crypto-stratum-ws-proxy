@@ -490,6 +490,7 @@ const server = http.createServer(async (req, res) => {
       const id = crypto.randomUUID ? crypto.randomUUID() : `ord_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const memo = generateMemo();
       const now = new Date().toISOString();
+      const buyerContact = body.buyerContact ? String(body.buyerContact).trim().slice(0, 120) : '';
 
       const order = {
         id,
@@ -499,6 +500,7 @@ const server = http.createServer(async (req, res) => {
         expectedAmount,
         method,
         wallet: MERCHANT_TON_WALLET,
+        buyerContact,
         status: 'PENDING',
         digitalCodes: [],
         paidTxHash: null,
@@ -510,6 +512,29 @@ const server = http.createServer(async (req, res) => {
       saveOrders();
 
       console.log(`[Orders] Created ${memo} ($${order.totalUsd} / ${expectedAmount} ${method.toUpperCase()})`);
+
+      // Immediately notify admin in Telegram about the new purchase
+      const itemsText = items.map(i => `• ${i.name || i.id} ×${i.qty || 1} ($${i.price || 0})`).join('\n');
+      const contactLine = buyerContact ? `\nКонтакт: <b>${buyerContact}</b>` : '';
+      const tgMsg = await sendTelegramMessage(
+        `🛒 <b>Новый заказ ${memo}</b>\n\n` +
+        `${itemsText}\n\n` +
+        `Сумма: <b>$${order.totalUsd}</b> (${expectedAmount} ${method.toUpperCase()})\n` +
+        `Статус: <b>Ожидает оплату TON</b>${contactLine}\n` +
+        `Время: <code>${new Date(now).toLocaleString('ru-RU')}</code>`,
+        {
+          inline_keyboard: [
+            [
+              { text: '⚡ Выдать авто-код (1 клик)', callback_data: `deliver_auto:${order.id}` },
+              { text: '✍️ Вставить свой код', callback_data: `prompt_code:${order.id}` }
+            ]
+          ]
+        }
+      );
+      if (tgMsg && tgMsg.message_id) {
+        pendingManualReplies.set(tgMsg.message_id, order.id);
+      }
+
       sendJson(res, 201, sanitizeOrder(order));
     } catch (err) {
       sendJson(res, 400, { error: err.message });
@@ -540,6 +565,40 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 404, { error: 'Order not found' });
       return;
     }
+    sendJson(res, 200, sanitizeOrder(order));
+    return;
+  }
+
+  // POST /api/orders/:id/notify -> buyer clicked "Я оплатил"
+  const notifyMatch = pathname.match(/^\/api\/orders\/([^/]+)\/notify$/);
+  if (req.method === 'POST' && notifyMatch) {
+    const orderId = decodeURIComponent(notifyMatch[1]);
+    const order = orders.get(orderId);
+    if (!order) {
+      sendJson(res, 404, { error: 'Order not found' });
+      return;
+    }
+    const itemsText = order.items.map(i => `${i.name || i.id} ×${i.qty || 1}`).join(', ');
+    const contactLine = order.buyerContact ? `\nКонтакт: <b>${order.buyerContact}</b>` : '';
+    const msg = await sendTelegramMessage(
+      `🔔 <b>Покупатель нажал «Я оплатил»!</b>\n` +
+      `Заказ: <b>${order.memo}</b>\n` +
+      `Товары: <b>${itemsText}</b>\n` +
+      `Сумма: <b>$${order.totalUsd}</b> (${order.expectedAmount} ${order.method.toUpperCase()})${contactLine}\n` +
+      `<i>Проверяем транзакцию в сети TON...</i>`,
+      {
+        inline_keyboard: [
+          [
+            { text: '⚡ Выдать авто-код (1 клик)', callback_data: `deliver_auto:${order.id}` },
+            { text: '✍️ Вставить свой код', callback_data: `prompt_code:${order.id}` }
+          ]
+        ]
+      }
+    );
+    if (msg && msg.message_id) {
+      pendingManualReplies.set(msg.message_id, order.id);
+    }
+    await pollTonPayments();
     sendJson(res, 200, sanitizeOrder(order));
     return;
   }
